@@ -1,0 +1,642 @@
+/*
+ * ═══════════════════════════════════════════════════════════════
+ *  ESP32-C3 Mini - Firmware v8
+ *  Control autónomo de 4 pines con DS3231 RTC + BLE opcional
+ *
+ *  PINES DE SALIDA:
+ *    Pin 1 → GPIO 4   (también indicador de parpadeo)
+ *    Pin 2 → GPIO 5
+ *    Pin 3 → GPIO 6
+ *    Pin 4 → GPIO 7
+ *
+ *  DS3231 RTC (I2C):
+ *    SDA → GPIO 20   ← especificación #11
+ *    SCL → GPIO 21   ← especificación #11
+ *
+ *  DIFERENCIAS vs DevKit:
+ *    - NimBLE en lugar de Bluedroid (más estable en C3)
+ *    - I2C en GPIO 20/21 (especificación del proyecto)
+ *    - GPIO 18/19 reservados para USB → NO USAR
+ *    - Pines de salida 4,5,6,7 (primeros libres del C3)
+ *    - onDisconnect reinicia advertising directamente
+ *    - No necesita BLE2902 descriptor (NimBLE lo gestiona solo)
+ *    - Loop más limpio: sin lógica manual de reconexión
+ *
+ *  AUTONOMÍA:
+ *    - Ejecuta alarmas guardadas en NVS sin Bluetooth ni teléfono
+ *    - RTC DS3231 mantiene hora aunque se corte la luz
+ *    - Al reconectar el teléfono la app sincroniza y reenvía
+ *
+ *  CÓDIGOS DE PARPADEO (Pin 1 = GPIO 4):
+ *    1 parpadeo  → BLE cliente conectado
+ *    2 parpadeos → Alarma ejecutada OK
+ *    3 parpadeos → Alarma guardada en NVS
+ *    4 parpadeos → RTC sincronizado desde el teléfono
+ *    5 parpadeos → Error: RTC no encontrado en I2C
+ *    6 parpadeos → Error: NVS lleno (200 alarmas máximo)
+ *    7 parpadeos → Firmware iniciado correctamente
+ *    8 parpadeos → Reset / limpieza ejecutada
+ *
+ *  BLE NAME: "ESP32_Pines_Control"
+ *  SERVICE:  12345678-1234-1234-1234-123456789abc
+ *  CHAR RX:  abcdef01-1234-1234-1234-abcdef012345  (app → ESP32)
+ *  CHAR TX:  abcdef02-1234-1234-1234-abcdef012345  (ESP32 → app)
+ * ═══════════════════════════════════════════════════════════════
+ */
+
+#include <Arduino.h>
+#include <NimBLEDevice.h>      // ← NimBLE, NO BLEDevice.h del DevKit
+#include <Preferences.h>
+#include <Wire.h>
+#include <RTClib.h>
+
+// ──────────────────────────────────────────────────────────────
+//  PINES DE SALIDA
+//  C3 Mini: GPIO 4,5,6,7 primeros disponibles
+//  GPIO 18/19 = USB  → NO TOCAR
+//  GPIO 20/21 = I2C del RTC
+// ──────────────────────────────────────────────────────────────
+#define PIN_1   4
+#define PIN_2   5
+#define PIN_3   6
+#define PIN_4   7
+
+// ──────────────────────────────────────────────────────────────
+//  I2C DS3231  —  C3 Mini: SDA=20, SCL=21
+// ──────────────────────────────────────────────────────────────
+#define SDA_PIN  20
+#define SCL_PIN  21
+
+const int PINES[4] = {PIN_1, PIN_2, PIN_3, PIN_4};
+
+// ──────────────────────────────────────────────────────────────
+//  BLE UUIDs  (idénticos a la app y al DevKit)
+// ──────────────────────────────────────────────────────────────
+#define SERVICE_UUID   "12345678-1234-1234-1234-123456789abc"
+#define CHAR_RX_UUID   "abcdef01-1234-1234-1234-abcdef012345"
+#define CHAR_TX_UUID   "abcdef02-1234-1234-1234-abcdef012345"
+
+// ──────────────────────────────────────────────────────────────
+//  LÍMITES
+// ──────────────────────────────────────────────────────────────
+#define MAX_ALARMAS    200
+#define MAX_DURACIONES  20
+#define NVS_NS         "alarmas"
+
+// ──────────────────────────────────────────────────────────────
+//  ESTADO GLOBAL
+// ──────────────────────────────────────────────────────────────
+RTC_DS3231   rtc;
+bool         rtcOK           = false;
+bool         deviceConnected = false;
+
+// NimBLE usa sus propios tipos de puntero
+NimBLEServer*         pServer = nullptr;
+NimBLECharacteristic* pTX     = nullptr;
+
+Preferences  prefs;
+bool         pinState[4] = {false, false, false, false};
+
+// ──────────────────────────────────────────────────────────────
+//  ESTRUCTURA ALARMA  (idéntica al DevKit para compatibilidad)
+// ──────────────────────────────────────────────────────────────
+struct Alarma {
+    char     id[37];
+    char     pin[4];
+    bool     estado;
+    uint8_t  tipo;           // 0=hora local, 1=cuenta atras
+    int32_t  horaLocal;      // minutos desde medianoche
+    int32_t  cuentaMs;       // ms para primera ejecución (tipo 1)
+    bool     repetir;
+    int32_t  intervaloMs;
+    int32_t  vecesTotal;     // -1 = infinito
+    int32_t  vecesEj;
+    bool     tieneDuracion;
+    int32_t  duracionMs;
+    bool     activa;
+    uint32_t proximaMs;      // millis() de ejecución
+};
+
+Alarma alarmas[MAX_ALARMAS];
+int    numAlarmas = 0;
+
+// ──────────────────────────────────────────────────────────────
+//  APAGADOS AUTOMÁTICOS
+// ──────────────────────────────────────────────────────────────
+struct Duracion {
+    bool     activo;
+    char     pin[4];
+    uint32_t apagarEn;
+};
+
+Duracion duraciones[MAX_DURACIONES];
+int      numDuraciones = 0;
+
+// ──────────────────────────────────────────────────────────────
+//  TIMERS
+// ──────────────────────────────────────────────────────────────
+unsigned long tVerif  = 0;
+unsigned long tStatus = 0;
+unsigned long tRTClog = 0;
+
+// ══════════════════════════════════════════════════════════════
+//  PARPADEO — restaura estado previo del pin tras parpadear
+// ══════════════════════════════════════════════════════════════
+void parpadear(int veces, int ms = 120) {
+    bool prev = pinState[0];
+    digitalWrite(PIN_1, LOW);
+    delay(80);
+    for (int i = 0; i < veces; i++) {
+        digitalWrite(PIN_1, HIGH); delay(ms);
+        digitalWrite(PIN_1, LOW);  delay(ms);
+    }
+    delay(120);
+    digitalWrite(PIN_1, prev ? HIGH : LOW);
+}
+
+// ══════════════════════════════════════════════════════════════
+//  ENVÍO BLE — NimBLE usa std::string internamente
+// ══════════════════════════════════════════════════════════════
+void bleEnviar(const String& msg) {
+    if (!deviceConnected || pTX == nullptr) return;
+    pTX->setValue(msg.c_str());
+    pTX->notify();
+    delay(25);
+}
+
+// ══════════════════════════════════════════════════════════════
+//  PINES
+// ══════════════════════════════════════════════════════════════
+void setPin(int idx, bool on) {
+    if (idx < 0 || idx > 3) return;
+    pinState[idx] = on;
+    digitalWrite(PINES[idx], on ? HIGH : LOW);
+    Serial.printf("[PIN] P%d (GPIO %d) → %s\n", idx + 1, PINES[idx], on ? "ON" : "OFF");
+}
+
+void setPinByName(const char* p, bool on) {
+    if      (strcmp(p, "P1")  == 0) setPin(0, on);
+    else if (strcmp(p, "P2")  == 0) setPin(1, on);
+    else if (strcmp(p, "P3")  == 0) setPin(2, on);
+    else if (strcmp(p, "P4")  == 0) setPin(3, on);
+    else if (strcmp(p, "ALL") == 0) { for (int i = 0; i < 4; i++) setPin(i, on); }
+}
+
+String statusString() {
+    return "STATUS:P1=" + String(pinState[0] ? "1" : "0") +
+           ",P2=" + String(pinState[1] ? "1" : "0") +
+           ",P3=" + String(pinState[2] ? "1" : "0") +
+           ",P4=" + String(pinState[3] ? "1" : "0");
+}
+
+// ══════════════════════════════════════════════════════════════
+//  RTC
+// ══════════════════════════════════════════════════════════════
+String horaRTC() {
+    if (!rtcOK) return "SIN_RTC";
+    DateTime n = rtc.now();
+    char buf[32];
+    sprintf(buf, "%02d:%02d:%02d %02d/%02d/%04d",
+            n.hour(), n.minute(), n.second(),
+            n.day(), n.month(), n.year());
+    return String(buf);
+}
+
+void calcularProximaLocal(int idx) {
+    if (!rtcOK || alarmas[idx].tipo != 0) return;
+    DateTime now = rtc.now();
+    int  hObj   = alarmas[idx].horaLocal / 60;
+    int  mObj   = alarmas[idx].horaLocal % 60;
+    long ahoraS = (long)now.hour() * 3600L + now.minute() * 60 + now.second();
+    long objS   = (long)hObj * 3600L + mObj * 60;
+    long diffS  = objS - ahoraS;
+    if (diffS <= 0) diffS += 86400L;
+    alarmas[idx].proximaMs = millis() + (uint32_t)(diffS * 1000UL);
+}
+
+// ══════════════════════════════════════════════════════════════
+//  NVS
+// ══════════════════════════════════════════════════════════════
+void nvsGuardar() {
+    prefs.begin(NVS_NS, false);
+    prefs.putInt("num", numAlarmas);
+    for (int i = 0; i < numAlarmas; i++)
+        prefs.putBytes(("a" + String(i)).c_str(), &alarmas[i], sizeof(Alarma));
+    prefs.end();
+}
+
+void nvsCargar() {
+    prefs.begin(NVS_NS, true);
+    numAlarmas = prefs.getInt("num", 0);
+    if (numAlarmas < 0 || numAlarmas > MAX_ALARMAS) numAlarmas = 0;
+    for (int i = 0; i < numAlarmas; i++)
+        prefs.getBytes(("a" + String(i)).c_str(), &alarmas[i], sizeof(Alarma));
+    prefs.end();
+    Serial.printf("[NVS] %d alarmas cargadas\n", numAlarmas);
+}
+
+void nvsBorrarTodo() {
+    prefs.begin(NVS_NS, false);
+    prefs.clear();
+    prefs.end();
+    numAlarmas = 0;
+    memset(alarmas, 0, sizeof(alarmas));
+    Serial.println("[NVS] Todo borrado");
+    parpadear(8);
+}
+
+// ══════════════════════════════════════════════════════════════
+//  APAGADOS AUTOMÁTICOS
+// ══════════════════════════════════════════════════════════════
+void registrarDuracion(const char* pin, uint32_t durMs) {
+    for (int i = 0; i < numDuraciones; i++) {
+        if (strcmp(duraciones[i].pin, pin) == 0) {
+            duraciones[i].activo   = true;
+            duraciones[i].apagarEn = millis() + durMs;
+            return;
+        }
+    }
+    if (numDuraciones >= MAX_DURACIONES) return;
+    duraciones[numDuraciones].activo   = true;
+    strncpy(duraciones[numDuraciones].pin, pin, 3);
+    duraciones[numDuraciones].pin[3]   = '\0';
+    duraciones[numDuraciones].apagarEn = millis() + durMs;
+    numDuraciones++;
+}
+
+void verificarDuraciones() {
+    uint32_t ahora = millis();
+    for (int i = 0; i < numDuraciones; i++) {
+        if (!duraciones[i].activo) continue;
+        if (ahora >= duraciones[i].apagarEn) {
+            duraciones[i].activo = false;
+            setPinByName(duraciones[i].pin, false);
+            bleEnviar("AUTO_OFF:" + String(duraciones[i].pin));
+            Serial.printf("[AUTO_OFF] %s apagado\n", duraciones[i].pin);
+        }
+    }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  EJECUTAR ALARMA
+// ══════════════════════════════════════════════════════════════
+void ejecutarAlarma(int idx) {
+    Alarma& a = alarmas[idx];
+
+    setPinByName(a.pin, a.estado);
+    a.vecesEj++;
+
+    bleEnviar("ALARM_OK:" + String(a.id) + ":" + String(a.pin) + ":" + (a.estado ? "1" : "0"));
+    parpadear(2);
+
+    Serial.printf("[ALARM] Ejecutada: %s→%s (vez %d/%d)\n",
+                  a.pin, a.estado ? "ON" : "OFF", a.vecesEj,
+                  a.vecesTotal == -1 ? -1 : a.vecesTotal);
+
+    if (a.tieneDuracion && a.estado)
+        registrarDuracion(a.pin, (uint32_t)a.duracionMs);
+
+    bool puedeRepetir = a.repetir && (a.vecesTotal == -1 || a.vecesEj < a.vecesTotal);
+    if (puedeRepetir) {
+        if (a.tipo == 0 && rtcOK) calcularProximaLocal(idx);
+        else                       a.proximaMs = millis() + (uint32_t)a.intervaloMs;
+        a.activa = true;
+    } else {
+        a.activa = false;
+    }
+    nvsGuardar();
+}
+
+// ══════════════════════════════════════════════════════════════
+//  VERIFICAR ALARMAS  (cada segundo)
+// ══════════════════════════════════════════════════════════════
+void verificarAlarmas() {
+    verificarDuraciones();
+    uint32_t ahora = millis();
+    for (int i = 0; i < numAlarmas; i++) {
+        if (!alarmas[i].activa) continue;
+        if (ahora >= alarmas[i].proximaMs) ejecutarAlarma(i);
+    }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  PROCESAR COMANDOS BLE  (lógica idéntica al DevKit)
+// ══════════════════════════════════════════════════════════════
+void procesarCmd(String cmd) {
+    cmd.trim();
+    Serial.println("[CMD] " + cmd);
+
+    if (cmd.startsWith("TIME:")) {
+        uint32_t epoch = (uint32_t)cmd.substring(5).toInt();
+        if (rtcOK) {
+            rtc.adjust(DateTime(epoch));
+            for (int i = 0; i < numAlarmas; i++)
+                if (alarmas[i].activa && alarmas[i].tipo == 0)
+                    calcularProximaLocal(i);
+            parpadear(4);
+            bleEnviar("TIME_OK:" + horaRTC());
+        } else {
+            bleEnviar("TIME_ERR:SIN_RTC");
+        }
+        return;
+    }
+
+    if (cmd == "STATUS") { bleEnviar(statusString()); return; }
+
+    if (cmd == "DEBUG") {
+        bleEnviar("DBG:RTC=" + horaRTC() +
+                  " Alarmas=" + String(numAlarmas) +
+                  " Libre=" + String(MAX_ALARMAS - numAlarmas));
+        int enviadas = 0;
+        for (int i = 0; i < numAlarmas && enviadas < 10; i++) {
+            if (!alarmas[i].activa) continue;
+            uint32_t ahora  = millis();
+            uint32_t faltan = (alarmas[i].proximaMs > ahora)
+                              ? (alarmas[i].proximaMs - ahora) / 1000 : 0;
+            bleEnviar("DBG:A" + String(i) + ":" + String(alarmas[i].pin) +
+                      ":" + (alarmas[i].estado ? "1" : "0") +
+                      " en=" + String(faltan) + "s x=" + String(alarmas[i].vecesEj));
+            delay(30);
+            enviadas++;
+        }
+        return;
+    }
+
+    if (cmd == "RESET") {
+        bleEnviar("RESET_OK"); delay(300); ESP.restart(); return;
+    }
+
+    if (cmd == "ALARM:CLEAR") {
+        nvsBorrarTodo(); bleEnviar("ALARM_CLEAR_OK"); return;
+    }
+
+    if (cmd == "ALARM:LIST") {
+        bleEnviar("ALARM_COUNT:" + String(numAlarmas));
+        for (int i = 0; i < numAlarmas; i++) {
+            uint32_t ahora  = millis();
+            uint32_t faltan = (alarmas[i].proximaMs > ahora)
+                              ? (alarmas[i].proximaMs - ahora) / 1000 : 0;
+            bleEnviar("ALARM_INFO:" + String(alarmas[i].id) + ":" +
+                      String(alarmas[i].pin) + ":" +
+                      (alarmas[i].estado ? "1" : "0") + ":" +
+                      (alarmas[i].activa ? "1" : "0") + ":" +
+                      String(faltan) + "s");
+            delay(40);
+        }
+        return;
+    }
+
+    if (cmd.startsWith("ALARM:DEL:")) {
+        String delId = cmd.substring(10);
+        for (int i = 0; i < numAlarmas; i++) {
+            if (String(alarmas[i].id) == delId) {
+                for (int j = i; j < numAlarmas - 1; j++) alarmas[j] = alarmas[j + 1];
+                numAlarmas--;
+                nvsGuardar();
+                bleEnviar("ALARM_DEL_OK:" + delId);
+                Serial.println("[NVS] Alarma eliminada");
+                return;
+            }
+        }
+        bleEnviar("ERROR:NOT_FOUND");
+        return;
+    }
+
+    if (cmd.startsWith("ALARM:ADD:")) {
+        if (numAlarmas >= MAX_ALARMAS) {
+            bleEnviar("ERROR:MAX_ALARMAS"); parpadear(6); return;
+        }
+        String d = cmd.substring(10);
+        String f[13];
+        int n = 0, ini = 0;
+        for (int i = 0; i <= (int)d.length() && n < 13; i++) {
+            if (i == (int)d.length() || d[i] == ':') {
+                f[n++] = d.substring(ini, i);
+                ini = i + 1;
+            }
+        }
+        if (n < 11) { bleEnviar("ERROR:FORMATO:campos=" + String(n)); return; }
+
+        Alarma& a = alarmas[numAlarmas];
+        memset(&a, 0, sizeof(Alarma));
+        strncpy(a.id,  f[0].c_str(), 36); a.id[36] = '\0';
+        strncpy(a.pin, f[1].c_str(), 3);  a.pin[3] = '\0';
+        a.estado        = f[2].toInt() == 1;
+        a.tipo          = (uint8_t)f[3].toInt();
+        a.horaLocal     = f[4].toInt();
+        a.cuentaMs      = f[5].toInt();
+        a.repetir       = f[6].toInt() == 1;
+        a.intervaloMs   = f[7].toInt();
+        a.vecesTotal    = f[8].toInt();
+        a.tieneDuracion = f[9].toInt() == 1;
+        a.duracionMs    = f[10].toInt();
+        a.vecesEj       = 0;
+        a.activa        = true;
+
+        if (a.tipo == 0 && rtcOK) calcularProximaLocal(numAlarmas);
+        else                       a.proximaMs = millis() + (uint32_t)a.cuentaMs;
+
+        numAlarmas++;
+        nvsGuardar();
+        bleEnviar("ALARM_ADDED:" + String(a.id));
+        parpadear(3);
+        Serial.printf("[NVS] Guardada: %s %s→%s tipo=%d\n",
+                      a.id, a.pin, a.estado ? "ON" : "OFF", a.tipo);
+        return;
+    }
+
+    // Control manual de pines
+    if (cmd == "P1:1") { setPin(0, true);  bleEnviar("P1=ON");  return; }
+    if (cmd == "P1:0") { setPin(0, false); bleEnviar("P1=OFF"); return; }
+    if (cmd == "P2:1") { setPin(1, true);  bleEnviar("P2=ON");  return; }
+    if (cmd == "P2:0") { setPin(1, false); bleEnviar("P2=OFF"); return; }
+    if (cmd == "P3:1") { setPin(2, true);  bleEnviar("P3=ON");  return; }
+    if (cmd == "P3:0") { setPin(2, false); bleEnviar("P3=OFF"); return; }
+    if (cmd == "P4:1") { setPin(3, true);  bleEnviar("P4=ON");  return; }
+    if (cmd == "P4:0") { setPin(3, false); bleEnviar("P4=OFF"); return; }
+    if (cmd == "ALL:1") { for (int i=0;i<4;i++) setPin(i, true);  bleEnviar("ALL=ON");  return; }
+    if (cmd == "ALL:0") { for (int i=0;i<4;i++) setPin(i, false); bleEnviar("ALL=OFF"); return; }
+
+    bleEnviar("CMD_UNKNOWN:" + cmd);
+    Serial.println("[CMD] Desconocido: " + cmd);
+}
+
+// ══════════════════════════════════════════════════════════════
+//  NimBLE CALLBACKS
+//  Diferencia clave vs DevKit:
+//  - onDisconnect reinicia advertising aquí directamente
+//  - No se necesita lógica oldConnected en el loop()
+// ══════════════════════════════════════════════════════════════
+class ServerCB : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer*) override {
+        deviceConnected = true;
+        Serial.println("[BLE] Cliente conectado");
+        parpadear(1);
+    }
+    void onDisconnect(NimBLEServer*) override {
+        deviceConnected = false;
+        Serial.println("[BLE] Desconectado — reanudando publicidad");
+        NimBLEDevice::startAdvertising();   // NimBLE: se hace directo aquí
+    }
+};
+
+class CharRxCB : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* c) override {
+        String v = c->getValue().c_str();
+        v.trim();
+        if (v.length() > 0) procesarCmd(v);
+    }
+};
+
+// ══════════════════════════════════════════════════════════════
+//  SETUP
+// ══════════════════════════════════════════════════════════════
+void setup() {
+    Serial.begin(115200);
+    delay(500);
+    Serial.println("\n╔══════════════════════════════════╗");
+    Serial.println("║  ESP32-C3 Mini  -  Firmware v8   ║");
+    Serial.println("╚══════════════════════════════════╝");
+
+    // Pines de salida
+    for (int i = 0; i < 4; i++) {
+        pinMode(PINES[i], OUTPUT);
+        digitalWrite(PINES[i], LOW);
+    }
+    Serial.printf("[PIN] GPIO %d,%d,%d,%d → salida\n", PIN_1, PIN_2, PIN_3, PIN_4);
+
+    // RTC DS3231 — C3 Mini: SDA=20, SCL=21
+    Wire.begin(SDA_PIN, SCL_PIN);
+    if (rtc.begin(&Wire)) {
+        rtcOK = true;
+        if (rtc.lostPower())
+            Serial.println("[RTC] ⚠ Sin hora válida — esperando TIME: del teléfono");
+        else
+            Serial.println("[RTC] ✓ Hora actual: " + horaRTC());
+    } else {
+        rtcOK = false;
+        Serial.println("[RTC] ✗ No encontrado (SDA=20, SCL=21)");
+        parpadear(5);
+    }
+
+    // Cargar alarmas del NVS
+    memset(duraciones, 0, sizeof(duraciones));
+    nvsCargar();
+
+    if (rtcOK) {
+        for (int i = 0; i < numAlarmas; i++)
+            if (alarmas[i].activa && alarmas[i].tipo == 0)
+                calcularProximaLocal(i);
+    }
+
+    // BLE con NimBLE
+    NimBLEDevice::init("ESP32_Pines_Control");
+    NimBLEDevice::setMTU(512);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9);   // máxima potencia C3
+
+    pServer = NimBLEDevice::createServer();
+    pServer->setCallbacks(new ServerCB());
+
+    NimBLEService* svc = pServer->createService(SERVICE_UUID);
+
+    // RX: la app escribe aquí
+    NimBLECharacteristic* pRX = svc->createCharacteristic(
+        CHAR_RX_UUID,
+        NIMBLE_PROPERTY::WRITE |
+        NIMBLE_PROPERTY::WRITE_NR);
+    pRX->setCallbacks(new CharRxCB());
+
+    // TX: el ESP32 notifica aquí
+    // NimBLE NO necesita addDescriptor(new BLE2902()) — lo gestiona solo
+    pTX = svc->createCharacteristic(
+        CHAR_TX_UUID,
+        NIMBLE_PROPERTY::NOTIFY |
+        NIMBLE_PROPERTY::READ);
+
+    svc->start();
+
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->addServiceUUID(SERVICE_UUID);
+    adv->setScanResponse(true);
+    NimBLEDevice::startAdvertising();
+
+    Serial.printf("[BLE] 'ESP32_Pines_Control' | RTC:%s | Alarmas:%d/%d\n",
+                  rtcOK ? "OK" : "NO", numAlarmas, MAX_ALARMAS);
+
+    parpadear(7);
+    Serial.println("[BOOT] Listo — funcionando de forma autónoma");
+}
+
+// ══════════════════════════════════════════════════════════════
+//  LOOP
+//  Más limpio que el DevKit: NimBLE maneja reconexión solo
+// ══════════════════════════════════════════════════════════════
+void loop() {
+    unsigned long ahora = millis();
+
+    // Verificar alarmas y apagados cada 1 s
+    if (ahora - tVerif >= 1000) {
+        tVerif = ahora;
+        verificarAlarmas();
+    }
+
+    // STATUS automático al cliente cada 10 s
+    if (deviceConnected && ahora - tStatus >= 10000) {
+        tStatus = ahora;
+        bleEnviar(statusString());
+    }
+
+    // Log RTC en Serial cada 60 s
+    if (rtcOK && ahora - tRTClog >= 60000) {
+        tRTClog = ahora;
+        Serial.println("[RTC] " + horaRTC() + "  Alarmas: " + String(numAlarmas));
+    }
+
+    // NimBLE maneja reconexión en onDisconnect()
+    // No necesita lógica oldConnected como el DevKit
+
+    delay(10);
+}
+
+
+
+ini 
+
+
+
+
+; ═══════════════════════════════════════════════════════════════
+;  PlatformIO - ESP32-C3 Mini  Firmware v8
+;  VS Code: abre esta carpeta → PlatformIO → Build
+; ═══════════════════════════════════════════════════════════════
+
+[env:esp32-c3-mini]
+platform  = espressif32
+board     = esp32-c3-devkitm-1
+framework = arduino
+
+upload_speed  = 460800
+monitor_speed = 115200
+
+; ── Librerías ────────────────────────────────────────────────
+lib_deps =
+    adafruit/RTClib @ ^2.1.1
+    h2zero/NimBLE-Arduino @ ^1.4.1
+
+; ── Flags importantes para C3 ────────────────────────────────
+build_flags =
+    -DCORE_DEBUG_LEVEL=0
+    -DCONFIG_BT_NIMBLE_ENABLED=1
+    ; Deshabilita JTAG en GPIO 4-7 para poder usarlos como salida
+    -DCONFIG_ESP_SYSTEM_JTAG_ENABLE_DEFAULT=n
+
+; ── Partición con más espacio para NVS ───────────────────────
+board_build.partitions = min_spiffs.csv
+
+; ── Puerto serie (ajusta si es diferente) ────────────────────
+; monitor_port = COM4          ; Windows
+; monitor_port = /dev/ttyUSB0  ; Linux
+; monitor_port = /dev/tty.usbserial-0001  ; Mac
+
+; ── Filtro monitor para ver mejor los logs ───────────────────
+monitor_filters = esp32_exception_decoder, colorize
